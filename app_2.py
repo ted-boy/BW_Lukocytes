@@ -255,9 +255,10 @@ with tab_train:
                         b          = perm_e[i:i+batch_size]
                         pred       = model.forward(X_tr[b])
                         loss, grad = heatmap_loss(pred, Y_tr[b])
-                        ep_loss   += loss
+                        ep_loss   += loss * len(b)
                         model.backward(grad)
                         model.update(lr)
+                    ep_loss /= len(X_tr)
 
                     prog.progress(epoch / epochs)
 
