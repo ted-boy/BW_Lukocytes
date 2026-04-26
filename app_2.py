@@ -15,11 +15,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from cnn_model_v3 import (
     LeukocyteCNN, load_dataset, save_model, load_model,
-    preprocess_image, heatmap_loss, extract_detections,
-    WEIGHTS_FILE, IMG_SIZE,
+    preprocess_image, detection_loss, decode_output,
+    AdaptiveScheduler,
+    WEIGHTS_FILE, IMG_SIZE, MAX_CELLS, CONF_THRESH,
 )
 
-# ── Page config ─────────────────────────────────────────────────────────────────
+# ── Page config ──────────────────────────────────────────────────────────────
 
 st.set_page_config(page_title="Leukocyte Analyzer", page_icon="🔬", layout="wide")
 
@@ -39,7 +40,8 @@ p  { color:#8099a8; }
 .log-box   { background:#060a0d; border:1px solid #1a2530; border-radius:8px; padding:1rem;
              font-family:'JetBrains Mono',monospace; font-size:0.8rem; color:#4fc3f7;
              max-height:320px; overflow-y:auto; white-space:pre; }
-.stButton > button { background:#0e3a5c; color:#4fc3f7; border:1px solid #1a5a8c; border-radius:8px; font-weight:600; width:100%; }
+.stButton > button { background:#0e3a5c; color:#4fc3f7; border:1px solid #1a5a8c;
+                     border-radius:8px; font-weight:600; width:100%; }
 .stButton > button:hover { background:#1a5a8c; }
 .stTabs [data-baseweb="tab"] { font-weight:600; color:#4a6070; }
 .stTabs [aria-selected="true"] { color:#4fc3f7 !important; border-bottom-color:#4fc3f7 !important; }
@@ -47,7 +49,7 @@ p  { color:#8099a8; }
 </style>
 """, unsafe_allow_html=True)
 
-# ── Session state ───────────────────────────────────────────────────────────────
+# ── Session state ────────────────────────────────────────────────────────────
 
 for key, val in [
     ("model", None), ("trained_epochs", 0), ("last_val_loss", None),
@@ -63,10 +65,10 @@ def get_model():
     return st.session_state.model
 
 
-# ── Header ──────────────────────────────────────────────────────────────────────
+# ── Header ───────────────────────────────────────────────────────────────────
 
 st.markdown("# 🔬 Leukocyte Analyzer")
-st.markdown("<p style='color:#4a6070;margin-top:-0.8rem;margin-bottom:1.5rem;'>Heatmap CNN — count, position (x,y), and radius per cell</p>", unsafe_allow_html=True)
+st.markdown("<p style='color:#4a6070;margin-top:-0.8rem;margin-bottom:1.5rem;'>Direct regression CNN — outputs count, position (x,y), and radius entirely from the model</p>", unsafe_allow_html=True)
 
 hc1, hc2, hc3, hc4 = st.columns(4)
 with hc1:
@@ -85,37 +87,38 @@ st.markdown("<br>", unsafe_allow_html=True)
 tab_analyze, tab_train = st.tabs(["🧬 Analyze Image", "🏋️ Train CNN"])
 
 
-# ══════════════════════════════════════════════════════════════════════════════
+# ════════════════════════════════════════════════════════════════════════════
 # ANALYZE
-# ══════════════════════════════════════════════════════════════════════════════
+# ════════════════════════════════════════════════════════════════════════════
 
 with tab_analyze:
     st.markdown("## Analyze Image")
-    st.markdown("<p>Upload an image. The CNN outputs a heatmap, peaks become cell detections with position, radius, and confidence.</p>", unsafe_allow_html=True)
+    st.markdown("<p>Upload an image. The CNN directly outputs the position, radius, and confidence of every leukocyte — no sliders, no post-processing.</p>", unsafe_allow_html=True)
 
     file = st.file_uploader("Upload image", type=["tif","tiff","png","jpg","jpeg"], key="analyze_up")
 
-    sc1, sc2 = st.columns(2)
-    with sc1:
-        threshold = st.slider("Detection threshold", 0.05, 0.95, 0.3, 0.05,
-                               help="Higher = only very confident detections.")
-    with sc2:
-        min_dist = st.slider("Min distance between cells (px)", 5, 60, 12)
-
     if file:
         if not os.path.exists(WEIGHTS_FILE):
-            st.warning("Model not trained yet — results will be random.")
+            st.warning("⚠️ Model has not been trained yet — results will be random. Train it first.")
 
         model = get_model()
 
         with st.spinner("Running CNN..."):
-            x       = preprocess_image(file, size=IMG_SIZE)
-            heatmap = model.forward(x)[0, 0]
-            cells   = extract_detections(heatmap, threshold=threshold, min_distance=min_dist)
-            count   = len(cells)
+            x      = preprocess_image(file, size=IMG_SIZE)
+            raw    = model.forward(x)[0]          # (MAX_CELLS*4,)
+            cells  = decode_output(raw, img_size=IMG_SIZE, conf_thresh=CONF_THRESH)
+            count  = len(cells)
             st.session_state.last_count = count
 
-        orig_pil  = Image.open(file).convert("RGB").resize((IMG_SIZE, IMG_SIZE))
+        # ── Images ──────────────────────────────────────────────────────────
+        # Load original at its natural size for display
+        orig_pil     = Image.open(file).convert("RGB")
+        display_w, display_h = orig_pil.size
+
+        # Scale factor from model space (IMG_SIZE) to display space
+        scale_x = display_w / IMG_SIZE
+        scale_y = display_h / IMG_SIZE
+
         annotated = orig_pil.copy()
         draw      = ImageDraw.Draw(annotated)
 
@@ -125,9 +128,12 @@ with tab_analyze:
             else:          return (255, 80, 80)
 
         for i, cell in enumerate(cells):
-            cx, cy, r = cell["x"], cell["y"], cell["radius"]
+            # Scale from model pixel space → display pixel space
+            cx = int(cell["x"] * scale_x)
+            cy = int(cell["y"] * scale_y)
+            r  = int(cell["radius"] * ((scale_x + scale_y) / 2))
             col = conf_color(cell["confidence"])
-            draw.ellipse([cx-r, cy-r, cx+r, cy+r], outline=col, width=2)
+            draw.ellipse([cx-r, cy-r, cx+r, cy+r], outline=col, width=max(2, r//6))
             draw.text((cx-4, cy-r-13), str(i+1), fill=(255, 255, 80))
 
         st.markdown(f"## 🔢 {count} leukocyte{'s' if count != 1 else ''} detected")
@@ -143,13 +149,17 @@ with tab_analyze:
         st.download_button("⬇ Download annotated image", buf.getvalue(),
                            "leukocytes_detected.png", "image/png")
 
-        if cells:
-            st.markdown("### Detected leukocytes")
-            st.markdown(f"**{count} cell{'s' if count != 1 else ''} found.** Coordinates in pixels, origin at top-left.")
+        # ── Cell list ────────────────────────────────────────────────────────
+        st.markdown("")
+        st.markdown("### Detected leukocytes")
 
-            h0, h1, h2, h3, h4 = st.columns([0.4, 0.8, 0.8, 0.9, 1.8])
-            for h, label in zip([h0,h1,h2,h3,h4], ["**#**","**X (px)**","**Y (px)**","**Radius (px)**","**Confidence**"]):
-                h.markdown(label)
+        if cells:
+            st.markdown(f"**{count} cell{'s' if count != 1 else ''} found.** All values are directly from the CNN output. Coordinates in pixels (0,0 = top-left).")
+            st.markdown("")
+
+            h0,h1,h2,h3,h4 = st.columns([0.4, 0.8, 0.8, 0.9, 1.8])
+            for col, label in zip([h0,h1,h2,h3,h4], ["**#**","**X (px)**","**Y (px)**","**Radius (px)**","**Confidence**"]):
+                col.markdown(label)
             st.divider()
 
             for i, cell in enumerate(cells):
@@ -169,6 +179,7 @@ with tab_analyze:
                 )
 
             if count > 1:
+                st.markdown("")
                 st.markdown("### Summary")
                 confs = [c["confidence"] for c in cells]
                 radii = [c["radius"]     for c in cells]
@@ -177,39 +188,93 @@ with tab_analyze:
                 s2.metric("Avg radius",     f"{np.mean(radii):.1f} px")
                 s3.metric("Largest cell",   f"{max(radii)} px")
                 s4.metric("Smallest cell",  f"{min(radii)} px")
+
+            # ── Raw output table ─────────────────────────────────────────────
+            with st.expander("🔍 Raw CNN output (all slots)"):
+                st.markdown("Every slot the model evaluated, including empty ones.")
+                rh0,rh1,rh2,rh3,rh4 = st.columns([0.4,0.8,0.8,0.8,0.9])
+                for col, label in zip([rh0,rh1,rh2,rh3,rh4], ["**Slot**","**Conf**","**X (px)**","**Y (px)**","**Radius**"]):
+                    col.markdown(label)
+                st.divider()
+                for slot in range(MAX_CELLS):
+                    i    = slot * 4
+                    conf = float(raw[i])
+                    px   = int(round(float(raw[i+1]) * IMG_SIZE))
+                    py   = int(round(float(raw[i+2]) * IMG_SIZE))
+                    pr   = int(round(float(raw[i+3]) * IMG_SIZE))
+                    active = conf >= CONF_THRESH
+                    rc0,rc1,rc2,rc3,rc4 = st.columns([0.4,0.8,0.8,0.8,0.9])
+                    style = "color:#4fc3f7;font-weight:700;" if active else "color:#2a4050;"
+                    rc0.markdown(f"<span style='{style}'>{slot}</span>", unsafe_allow_html=True)
+                    rc1.markdown(f"<span style='{style}'>`{conf:.3f}`</span>", unsafe_allow_html=True)
+                    rc2.markdown(f"<span style='{style}'>`{px}`</span>", unsafe_allow_html=True)
+                    rc3.markdown(f"<span style='{style}'>`{py}`</span>", unsafe_allow_html=True)
+                    rc4.markdown(f"<span style='{style}'>`{pr} px`</span>", unsafe_allow_html=True)
+
         else:
-            st.info("No cells detected. Try lowering the detection threshold.")
+            st.info(f"No cells detected. The model returned confidence < {CONF_THRESH} for all slots. The model may need more training.")
+
+            with st.expander("🔍 Raw CNN output (all slots)"):
+                st.markdown("All slot outputs — all below the detection threshold.")
+                for slot in range(MAX_CELLS):
+                    i    = slot * 4
+                    conf = float(raw[i])
+                    px   = int(round(float(raw[i+1]) * IMG_SIZE))
+                    py   = int(round(float(raw[i+2]) * IMG_SIZE))
+                    pr   = int(round(float(raw[i+3]) * IMG_SIZE))
+                    st.markdown(f"Slot {slot} — conf: `{conf:.3f}` x: `{px}` y: `{py}` r: `{pr}px`")
+
     else:
         st.markdown("<br><p style='color:#2a4050;text-align:center;'>Upload an image to analyze</p>", unsafe_allow_html=True)
 
 
-# ══════════════════════════════════════════════════════════════════════════════
+# ════════════════════════════════════════════════════════════════════════════
 # TRAIN
-# ══════════════════════════════════════════════════════════════════════════════
+# ════════════════════════════════════════════════════════════════════════════
 
 with tab_train:
     st.markdown("## Train CNN")
-    st.markdown("<p>Point to your dataset folder. UI updates every 30 seconds with latest loss and a live graph.</p>", unsafe_allow_html=True)
+    st.markdown("<p>Point to your dataset. Training log and loss graph update every 30 seconds.</p>", unsafe_allow_html=True)
 
     dataset_path = st.text_input("Dataset folder path", "leukocyte_dataset")
 
     tc1, tc2 = st.columns(2)
     with tc1:
-        epochs     = st.slider("Epochs",        1, 200, 20)
-        lr         = st.select_slider("Learning rate", [0.0001, 0.0005, 0.001, 0.005], value=0.001)
+        epochs     = st.slider("Epochs",     1, 200, 20)
+        batch_size = st.select_slider("Batch size", [1, 2, 4, 8], value=4)
+        img_size   = st.select_slider("Image size", [64, 128], value=128)
     with tc2:
-        batch_size = st.select_slider("Batch size",    [1, 2, 4, 8], value=4)
-        img_size   = st.select_slider("Image size",    [64, 128],     value=128)
+        st.markdown("**Learning rates**")
+        lr_base = st.select_slider("Base lr (conv + FC layers)", [0.00001, 0.0001, 0.0005, 0.001, 0.005], value=0.001)
+        lr_conf = st.select_slider("Confidence lr",              [0.00001, 0.0001, 0.0005, 0.001, 0.005], value=0.001)
+        lr_x    = st.select_slider("X position lr",              [0.00001, 0.0001, 0.0005, 0.001, 0.005, 0.01], value=0.005)
+        lr_y    = st.select_slider("Y position lr",              [0.00001, 0.0001, 0.0005, 0.001, 0.005, 0.01], value=0.005)
+        lr_r    = st.select_slider("Radius lr",                  [0.00001, 0.0001, 0.0005, 0.001, 0.005], value=0.001)
 
-    btn_c, rst_c = st.columns([3, 1])
+    lr_schedule = {"base": lr_base, "conf": lr_conf, "x": lr_x, "y": lr_y, "r": lr_r}
+
+    auto_lr = st.toggle("Auto-adjust learning rates", value=True,
+                         help="Automatically increases lr when flat, decreases when zigzagging.")
+
+    btn_c, sav_c, rst_c = st.columns([3, 1, 1])
     with btn_c:
         train_btn = st.button("▶ Start Training")
+    with sav_c:
+        if st.button("💾 Save now"):
+            if st.session_state.model is not None:
+                save_model(st.session_state.model)
+                st.success("Saved!")
+            else:
+                st.warning("No model to save yet.")
     with rst_c:
         if st.button("Reset weights"):
-            for k in ["model","train_log","loss_history","trained_epochs","last_val_loss"]:
-                st.session_state[k] = None if k == "model" else ([] if k in ("train_log","loss_history") else 0 if k == "trained_epochs" else None)
             if os.path.exists(WEIGHTS_FILE):
                 os.remove(WEIGHTS_FILE)
+            st.session_state.model          = LeukocyteCNN()
+            st.session_state.train_log      = []
+            st.session_state.loss_history   = []
+            st.session_state.trained_epochs = 0
+            st.session_state.last_val_loss  = None
             st.success("Reset.")
             st.rerun()
 
@@ -233,10 +298,10 @@ with tab_train:
 
                 st.info(f"Loaded {n} images — {len(X_tr)} train / {len(X_te)} val")
 
-                prog        = st.progress(0)
-                status      = st.empty()
-                log_box     = st.empty()
-                chart_ph    = st.empty()
+                prog     = st.progress(0)
+                status   = st.empty()
+                log_box  = st.empty()
+                chart_ph = st.empty()
 
                 log_lines    = list(st.session_state.train_log)
                 loss_history = list(st.session_state.loss_history)
@@ -244,48 +309,73 @@ with tab_train:
                 last_update  = time.time()
                 val_loss     = 0.0
 
+                # Init scheduler
+                scheduler = AdaptiveScheduler(lr_schedule) if auto_lr else None
+
                 log_lines.append(f"{'Epoch':>6}  {'Train Loss':>12}  {'Val Loss':>10}")
                 log_lines.append("─" * 34)
 
                 for epoch in range(1, epochs + 1):
-                    ep_loss = 0.0
-                    perm_e  = np.random.permutation(len(X_tr))
+                    ep_loss   = 0.0
+                    n_batches = 0
+                    perm_e    = np.random.permutation(len(X_tr))
 
                     for i in range(0, len(X_tr), batch_size):
                         b          = perm_e[i:i+batch_size]
                         pred       = model.forward(X_tr[b])
-                        loss, grad = heatmap_loss(pred, Y_tr[b])
-                        ep_loss   += loss * len(b)
+                        loss, grad, _ = detection_loss(pred, Y_tr[b])
+                        ep_loss   += loss
+                        n_batches += 1
                         model.backward(grad)
-                        model.update(lr)
-                    ep_loss /= len(X_tr)
+                        model.update(lr_schedule)
 
+                    ep_loss_avg = ep_loss / max(1, n_batches)
                     prog.progress(epoch / epochs)
 
-                    vp       = model.forward(X_te)
-                    val_loss, _ = heatmap_loss(vp, Y_te)
-                    val_loss = float(val_loss)
+                    vp                      = model.forward(X_te)
+                    val_loss, _, breakdown  = detection_loss(vp, Y_te)
+                    val_loss                = float(val_loss)
+
+                    # Step scheduler
+                    if scheduler:
+                        scheduler.step(breakdown)
+                        adj_log = scheduler.pop_log()
+                        for entry in adj_log:
+                            log_lines.append(entry)
+                        lr_schedule = scheduler.get_lr_schedule()
 
                     loss_history.append((
                         st.session_state.trained_epochs + epoch,
-                        round(ep_loss, 4),
+                        round(ep_loss_avg, 4),
                         round(val_loss, 4),
+                        breakdown,
                     ))
 
                     now = time.time()
-                    if now - last_update >= 30 or epoch in (1, epochs):
+                    if True:  # update every epoch
                         last_update = now
                         log_lines.append(
-                            f"{st.session_state.trained_epochs+epoch:>6}  {ep_loss:>12.4f}  {val_loss:>10.4f}"
+                            f"{st.session_state.trained_epochs+epoch:>6}  {ep_loss_avg:>12.4f}  {val_loss:>10.4f}"
                         )
-                        status.markdown(f"**Epoch {epoch}/{epochs}** — train `{ep_loss:.4f}` — val `{val_loss:.4f}`")
+                        status.markdown(f"**Epoch {epoch}/{epochs}** — train `{ep_loss_avg:.4f}` — val `{val_loss:.4f}`")
                         log_box.markdown("<div class='log-box'>" + "\n".join(log_lines) + "</div>", unsafe_allow_html=True)
 
                         if len(loss_history) > 1:
                             ep_ns = [h[0] for h in loss_history]
                             trl   = [h[1] for h in loss_history]
                             vl    = [h[2] for h in loss_history]
+
+                            # Combined loss
                             chart_ph.line_chart({"Train loss": dict(zip(ep_ns, trl)), "Val loss": dict(zip(ep_ns, vl))})
+
+                            # Per-component breakdown — updates every epoch
+                            if len(loss_history[0]) > 3:
+                                bd_labels = {"conf": "Confidence", "x": "X position", "y": "Y position", "r": "Radius"}
+                                gc1, gc2, gc3, gc4 = chart_ph.columns(4)
+                                for key, col in zip(bd_labels, [gc1, gc2, gc3, gc4]):
+                                    vals = [h[3][key] for h in loss_history]
+                                    col.markdown(f"**{bd_labels[key]}**")
+                                    col.line_chart({bd_labels[key]: dict(zip(ep_ns, vals))})
 
                 save_model(model)
                 st.session_state.model           = model
@@ -309,3 +399,12 @@ with tab_train:
         trl  = [x[1] for x in h]
         vl   = [x[2] for x in h]
         st.line_chart({"Train loss": dict(zip(ep_n, trl)), "Val loss": dict(zip(ep_n, vl))})
+
+        if len(h[0]) > 3:
+            st.markdown("### Per-component val loss")
+            gc1, gc2, gc3, gc4 = st.columns(4)
+            bd_map = {"conf": ("Confidence", gc1), "x": ("X position", gc2), "y": ("Y position", gc3), "r": ("Radius", gc4)}
+            for key, (label, col) in bd_map.items():
+                vals = [x[3][key] for x in h if len(x) > 3]
+                col.markdown(f"**{label}**")
+                col.line_chart({label: dict(zip(ep_n[-len(vals):], vals))})
